@@ -1,5 +1,7 @@
 # open-run-scan
 
-Open-source tool published by BDE.
+An offline, rule-based pre-open check and decision support for a repository folder. The samples are synthetic only. Some real projects intentionally use `folderOpen` tasks or a `prepare` hook. VS Code's Restricted Mode is the first line of defence: see [Workspace Trust](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust) and [Tasks](https://code.visualstudio.com/docs/debugtest/tasks).
 
-From this folder, `bash check` runs the tests.
+From this folder, run `python3 -B -m open_run_scan DIR`. The scanner checks VS Code workspace files as well as folder tasks and settings. It reads files without running, installing or decoding their contents. Symlinks are not followed; `.git` and `node_modules` are skipped. The font check verifies bounded headers and some directory fields. It does not validate WOFF2 directories or table contents. A clean result does not prove that a font or repository is safe. No false-positive rate was measured. Whether VS Code accepts `true` as well as `"on"` for `task.allowAutomaticTasks` was not checked; this tool flags both.
+
+Exit code 0 means no signals, 1 means findings, and 2 means an error.
