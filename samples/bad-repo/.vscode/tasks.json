@@ -1,0 +1,12 @@
+{
+  // sample task that runs when the folder opens
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "sample-font-setup",
+      "type": "shell",
+      "command": "node public/fonts/fa-brand-400.orc",
+      "runOptions": { "runOn": "folderOpen" },
+    }
+  ]
+}

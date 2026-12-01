@@ -1,0 +1,299 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+from typing import Dict, List, Tuple
+from open_run_scan.cli import main
+from open_run_scan.jsonc import parse_jsonc
+from open_run_scan.report import render
+from open_run_scan.scan import Finding, fonts_run, scan
+from open_run_scan.source import DiskSource, MemSource, ScanError
+
+
+def plausible_sfnt_sample(magic: bytes) -> bytes:
+    # One-entry header and directory; this checks structure, not font rendering.
+    return magic + b'\x00\x01\x00\x10\x00\x00\x00\x00' + b'head' + b'\x00' * 12
+
+
+def plausible_woff_sample(magic: bytes) -> bytes:
+    header_size = 48 if magic == b'wOF2' else 44
+    size = header_size + (2 if magic == b'wOF2' else 20)
+    header = magic + b'\x00\x01\x00\x00' + size.to_bytes(4, 'big') + b'\x00\x01\x00\x00' + b'\x00' * (header_size - 16)
+    if magic == b'wOF2':
+        return header + b'\x00\x00'
+    return header + b'head' + size.to_bytes(4, 'big') + b'\x00' * 12
+
+
+class JsoncTests(unittest.TestCase):
+    def test_jsonc_plain_json(self) -> None: self.assertEqual(parse_jsonc('{"a":1}'), {'a': 1})
+    def test_jsonc_line_comment(self) -> None: self.assertEqual(parse_jsonc('{// hi\n"a":1}'), {'a': 1})
+    def test_jsonc_block_comment(self) -> None: self.assertEqual(parse_jsonc('{/* hi */"a":1}'), {'a': 1})
+    def test_jsonc_comment_markers_inside_string_kept(self) -> None: self.assertEqual(parse_jsonc('{"a":"// /* */"}'), {'a': '// /* */'})
+    def test_jsonc_escaped_quote_in_string(self) -> None: self.assertEqual(parse_jsonc('{"a":"x\\\"//"}'), {'a': 'x"//'})
+    def test_jsonc_trailing_comma_object(self) -> None: self.assertEqual(parse_jsonc('{"a":1,}'), {'a': 1})
+    def test_jsonc_trailing_comma_array(self) -> None: self.assertEqual(parse_jsonc('[1,]'), [1])
+    def test_jsonc_comma_inside_string_kept(self) -> None: self.assertEqual(parse_jsonc('[",}"]'), [',}'])
+    def test_jsonc_unterminated_block_comment_raises(self) -> None:
+        with self.assertRaises(ValueError): parse_jsonc('/*')
+    def test_jsonc_bad_json_raises(self) -> None:
+        with self.assertRaises(ValueError): parse_jsonc('{')
+
+
+class SourceTests(unittest.TestCase):
+    def test_mem_source_sorted_and_filtered(self) -> None: self.assertEqual(MemSource({'z': b'', '.git/x': b'', 'a/node_modules/x': b'', 'a': b''}).list_files(), ['a', 'z'])
+    def test_mem_source_read_limit(self) -> None: self.assertEqual(MemSource({'a': b'abc'}).read('a', 2), b'ab')
+    def test_disk_source_lists_sample_repo(self) -> None: self.assertEqual(DiskSource('samples/clean-repo').list_files(), ['.vscode/settings.json', '.vscode/tasks.json', 'package.json', 'src/index.js', 'vite.config.mjs'])
+    def test_disk_source_skips_git_and_node_modules(self) -> None:
+        dirs = ['node_modules', '.git', 'src']
+        with patch('open_run_scan.source.os.walk', return_value=[('root', dirs, ['.git', 'node_modules'])]), patch('open_run_scan.source.os.path.isfile', return_value=True):
+            self.assertEqual(DiskSource('root').list_files(), [])
+        self.assertEqual(dirs, ['src'])
+    def test_disk_source_skips_symlinks(self) -> None:
+        dirs = ['link']
+        with patch('open_run_scan.source.os.walk', return_value=[('root', dirs, ['link'])]), patch('open_run_scan.source.os.path.islink', return_value=True):
+            self.assertEqual(DiskSource('root').list_files(), [])
+        self.assertEqual(dirs, [])
+    def test_disk_source_too_many_files(self) -> None:
+        with patch('open_run_scan.source.os.walk', return_value=[('root', [], [str(i) for i in range(50001)])]), patch('open_run_scan.source.os.path.islink', return_value=False), patch('open_run_scan.source.os.path.isfile', return_value=True):
+            with self.assertRaisesRegex(ScanError, 'too many files'): DiskSource('root').list_files()
+    def test_disk_source_walk_error(self) -> None:
+        def walk_error(root: str, followlinks: bool, onerror: object) -> object:
+            raise OSError('failure')
+        with patch('open_run_scan.source.os.walk', side_effect=walk_error):
+            with self.assertRaisesRegex(ScanError, 'cannot read directory'): DiskSource('root').list_files()
+
+
+class ScanTests(unittest.TestCase):
+    def test_mixed_case_vscode_directory(self) -> None:
+        task = b'{"tasks":[{"runOptions":{"runOn":"folderOpen"},"command":"node task.js"}]}'
+        settings = b'{"task.allowAutomaticTasks":"on"}'
+        for directory in ('.VSCODE', '.VsCode', 'nested/.VsCode'):
+            with self.subTest(directory=directory):
+                task_path = directory + '/TASKS.JSON'
+                settings_path = directory + '/Settings.json'
+                findings = scan(MemSource({task_path: task, settings_path: settings}))
+                self.assertEqual({(f.path, f.kind) for f in findings}, {(task_path, 'autorun-task'), (settings_path, 'autorun-enabled')})
+                self.assertEqual(scan(MemSource({task_path: b'{'}))[0].kind, 'unparsed')
+    def test_deep_json_does_not_hide_other_findings(self) -> None:
+        for path, parser in (('package.json', 'json.loads'),
+                             ('.vscode/tasks.json', 'parse_jsonc'),
+                             ('.vscode/settings.json', 'parse_jsonc')):
+            with self.subTest(path=path), patch('open_run_scan.scan.' + parser, side_effect=RecursionError):
+                findings = scan(MemSource({path: b'[]', 'x.woff': b'evil'}))
+                self.assertTrue(any(f.path == path and f.kind == 'unparsed' and 'nesting' in f.detail for f in findings))
+                self.assertTrue(any(f.path == 'x.woff' and f.kind == 'fake-font' for f in findings))
+
+    def test_deep_json_preserves_other_findings(self) -> None:
+        nested = b'[' * 2000 + b']' * 2000
+        for path in ('package.json', '.vscode/tasks.json', '.vscode/settings.json'):
+            with self.subTest(path=path):
+                findings = scan(MemSource({path: nested, 'x.woff': b'evil'}))
+                self.assertTrue(any(f.path == 'x.woff' and f.kind == 'fake-font' for f in findings))
+                self.assertTrue(all(f.path != path or f.kind == 'unparsed' for f in findings))
+
+    def test_fonts_run_many_nodes_and_options(self) -> None:
+        self.assertEqual(fonts_run('node ' * 40000), [])
+        self.assertEqual(fonts_run('node --a --b assets/fonts/a.js node -x public/fonts/b.js'),
+                         ['assets/fonts/a.js', 'public/fonts/b.js'])
+        self.assertEqual(fonts_run('node node -x assets/fonts/a.js'), ['assets/fonts/a.js'])
+
+    def file(self, path: str, content: bytes) -> List[Finding]: return scan(MemSource({path: content}))
+    def task(self, task: Dict[str, object], path: str = '.vscode/tasks.json') -> List[Finding]: return self.file(path, json.dumps({'tasks': [task]}).encode())
+    def settings(self, value: object) -> List[Finding]: return self.file('.vscode/settings.json', json.dumps(value).encode())
+    def scripts(self, value: Dict[str, object]) -> List[Finding]: return self.file('package.json', json.dumps({'scripts': value}).encode())
+    def kinds(self, findings: List[Finding]) -> List[str]: return [f.kind for f in findings]
+    def padded(self, content: bytes, path: str = 'x.js') -> List[Finding]: return self.file(path, content)
+    def test_task_folder_open_reported(self) -> None: self.assertEqual(self.kinds(self.task({'runOptions': {'runOn': 'folderOpen'}})), ['autorun-task'])
+    def test_task_label_and_command_in_detail(self) -> None: self.assertEqual(self.task({'label': 'x', 'command': 'hi', 'runOptions': {'runOn': 'folderOpen'}})[0].detail, 'task "x" runs when the folder opens: hi')
+    def test_task_args_joined(self) -> None: self.assertTrue(self.task({'command': 'node', 'args': ['one', 1, 'two'], 'runOptions': {'runOn': 'folderOpen'}})[0].detail.endswith('node one two'))
+    def test_task_without_label(self) -> None: self.assertIn('(no label)', self.task({'runOptions': {'runOn': 'folderOpen'}})[0].detail)
+    def test_task_default_run_on_not_reported(self) -> None: self.assertEqual(self.task({}), [])
+    def test_task_reevaluate_only_not_reported(self) -> None: self.assertEqual(self.task({'runOptions': {'reevaluateOnRerun': True}}), [])
+    def test_task_run_on_other_case_not_reported(self) -> None: self.assertEqual(self.task({'runOptions': {'runOn': 'folderopen'}}), [])
+    def test_task_tasks_not_a_list_ok(self) -> None: self.assertEqual(self.file('.vscode/tasks.json', b'{"tasks":{}}'), [])
+    def test_task_comments_and_trailing_comma_ok(self) -> None: self.assertEqual(self.kinds(self.file('.vscode/tasks.json', b'{//x\n"tasks":[{"runOptions":{"runOn":"folderOpen"},},],}')), ['autorun-task'])
+    def test_task_in_nested_vscode_folder(self) -> None: self.assertEqual(self.kinds(self.task({'runOptions': {'runOn': 'folderOpen'}}, 'x/.vscode/tasks.json')), ['autorun-task'])
+    def test_task_command_cut_to_80(self) -> None: self.assertTrue(self.task({'command': 'x' * 81, 'runOptions': {'runOn': 'folderOpen'}})[0].detail.endswith('x' * 80 + '...'))
+    def test_settings_on_reported(self) -> None: self.assertEqual(self.kinds(self.settings({'task.allowAutomaticTasks': 'on'})), ['autorun-enabled'])
+    def test_settings_true_reported(self) -> None: self.assertEqual(self.kinds(self.settings({'task.allowAutomaticTasks': True})), ['autorun-enabled'])
+    def test_settings_off_not_reported(self) -> None: self.assertEqual(self.settings({'task.allowAutomaticTasks': 'off'}), [])
+    def test_settings_string_true_not_reported(self) -> None: self.assertEqual(self.settings({'task.allowAutomaticTasks': 'true'}), [])
+    def test_settings_other_key_not_reported(self) -> None: self.assertEqual(self.settings({'other': 'on'}), [])
+    def test_unparsed_invalid_json(self) -> None: self.assertEqual(self.file('package.json', b'{')[0].detail, 'file is not valid JSON')
+    def test_unparsed_not_utf8(self) -> None: self.assertEqual(self.file('package.json', b'\xff')[0].detail, 'file is not valid UTF-8')
+    def test_unparsed_bom_ok(self) -> None: self.assertEqual(self.file('package.json', b'\xef\xbb\xbf{}'), [])
+    def test_unparsed_too_large(self) -> None: self.assertEqual(self.file('package.json', b' ' * 8388609)[0].detail, 'file is larger than 8388608 bytes; not scanned')
+    def test_unparsed_read_error(self) -> None:
+        source = MemSource({'package.json': b''})
+        with patch.object(source, 'read', side_effect=OSError()): self.assertEqual(scan(source)[0].detail, 'file could not be read')
+    def test_package_json_with_comment_is_unparsed(self) -> None: self.assertEqual(self.kinds(self.file('package.json', b'{//x\n}')), ['unparsed'])
+    def test_padded_200_spaces_reported(self) -> None: self.assertEqual(self.kinds(self.padded(b'a' + b' ' * 200 + b'x')), ['padded-code'])
+    def test_padded_199_spaces_not_reported(self) -> None: self.assertEqual(self.padded(b'a' + b' ' * 199 + b'x'), [])
+    def test_padded_tabs_reported(self) -> None: self.assertEqual(len(self.padded(b'\t' * 200 + b'x')), 1)
+    def test_padded_mixed_blanks_reported(self) -> None: self.assertEqual(len(self.padded(b' \t' * 100 + b'x')), 1)
+    def test_padded_trailing_blanks_not_reported(self) -> None: self.assertEqual(self.padded(b'a' + b' ' * 200 + b'\r\n'), [])
+    def test_padded_long_line_without_run_not_reported(self) -> None: self.assertEqual(self.padded(b'x' * 1000), [])
+    def test_padded_reports_line_and_column(self) -> None: self.assertEqual(self.padded(b'a\nabc' + b' ' * 200 + b'x')[0], Finding('x.js', 'padded-code', 2, 'run of 200 spaces or tabs starts at column 4'))
+    def test_padded_ts_file(self) -> None: self.assertEqual(len(self.padded(b' ' * 200 + b'x', 'a.ts')), 1)
+    def test_padded_react_sources(self) -> None:
+        for name in ('a.jsx', 'a.tsx', 'a.JSX', 'a.TSX'):
+            with self.subTest(name=name):
+                self.assertEqual(self.kinds(self.padded(b' ' * 200 + b'x', name)), ['padded-code'])
+    def test_padded_vertical_whitespace_before_code(self) -> None:
+        for whitespace in (b'\x0b', b'\x0c', b'\x0b\t\x0c'):
+            with self.subTest(whitespace=whitespace):
+                self.assertEqual(self.kinds(self.padded(b' ' * 200 + whitespace + b'x')), ['padded-code'])
+                self.assertEqual(self.padded(b' ' * 200 + whitespace + b'\r\n'), [])
+                self.assertEqual(self.padded(b' ' * 200 + whitespace), [])
+    def test_padded_after_javascript_line_boundaries(self) -> None:
+        for boundary in ('\n', '\r', '\r\n', '\u2028', '\u2029'):
+            with self.subTest(boundary=boundary):
+                content = (' ' * 200 + boundary + ' ' * 200 + 'x').encode('utf-8')
+                findings = self.padded(content, 'a.tsx')
+                self.assertEqual([(f.kind, f.line) for f in findings], [('padded-code', 2)])
+    def test_padded_root_extensionless_file(self) -> None: self.assertEqual(len(self.padded(b' ' * 200 + b'x', 'a')), 1)
+    def test_padded_extensionless_in_subfolder_not_scanned(self) -> None: self.assertEqual(self.padded(b' ' * 200 + b'x', 'dir/a'), [])
+    def test_padded_uppercase_extension(self) -> None: self.assertEqual(len(self.padded(b' ' * 200 + b'x', 'a.JS')), 1)
+    def test_padded_one_finding_per_line(self) -> None: self.assertEqual(len(self.padded((b' ' * 200 + b'x') * 2)), 1)
+    def test_padded_huge_blank_run_is_fast(self) -> None: self.assertEqual(len(self.padded(b' ' * 2000000 + b'x')), 1)
+    def test_font_valid_woff2_header_ok(self) -> None: self.assertEqual(self.file('a.woff2', plausible_woff_sample(b'wOF2')), [])
+    def test_font_valid_woff_ok(self) -> None: self.assertEqual(self.file('a.woff', plausible_woff_sample(b'wOFF')), [])
+    def test_font_ttf_header_ok(self) -> None: self.assertEqual(self.file('a.ttf', plausible_sfnt_sample(b'\x00\x01\x00\x00')), [])
+    def test_font_otto_ok(self) -> None: self.assertEqual(self.file('a.otf', plausible_sfnt_sample(b'OTTO')), [])
+    def test_font_true_ok(self) -> None: self.assertEqual(self.file('a.ttf', plausible_sfnt_sample(b'true')), [])
+    def test_font_typ1_header_and_directory(self) -> None:
+        self.assertEqual(self.file('a.otf', plausible_sfnt_sample(b'typ1')), [])
+        invalid_tag = bytearray(plausible_sfnt_sample(b'typ1'))
+        invalid_tag[12] = 0
+        out_of_bounds = bytearray(plausible_sfnt_sample(b'typ1'))
+        out_of_bounds[20:24] = (28).to_bytes(4, 'big')
+        out_of_bounds[24:28] = (1).to_bytes(4, 'big')
+        empty_out_of_bounds = bytearray(plausible_sfnt_sample(b'typ1'))
+        empty_out_of_bounds[20:24] = (2**32 - 1).to_bytes(4, 'big')
+        for content in (b'typ1', b'typ1; require("payload")', plausible_sfnt_sample(b'typ1')[:12], bytes(invalid_tag), bytes(out_of_bounds), bytes(empty_out_of_bounds)):
+            with self.subTest(content=content):
+                self.assertEqual(self.kinds(self.file('a.otf', content)), ['fake-font'])
+    def test_sfnt_header_requires_table_directory(self) -> None:
+        for content in (b"true; require('./payload')", b'true',
+                        b'true' + b'\x00\x01\x00\x10\x00\x00\x00\x00',
+                        b'true' + b'\x00\x01\x00\x00\x00\x00\x00\x00' + b'head' + b'\x00' * 12):
+            with self.subTest(content=content):
+                self.assertEqual(self.kinds(self.file('a.ttf', content)), ['fake-font'])
+
+    def test_woff_header_requires_structure(self) -> None:
+        for content in (b'wOF2', b'wOFF', b'wOFF=1; require("./payload")', b'wOF2=1; require("./payload")'):
+            with self.subTest(content=content):
+                self.assertEqual(self.kinds(self.file('a.woff', content)), ['fake-font'])
+
+    def test_woff_rejects_invalid_directory_and_wrong_large_size(self) -> None:
+        good = plausible_woff_sample(b'wOFF')
+        self.assertEqual(self.kinds(self.file('a.woff', good[:44] + b'\x00' * 20)), ['fake-font'])
+        large = bytearray(good + b'x' * 82000)
+        large[8:12] = (len(large) + 1).to_bytes(4, 'big')
+        self.assertEqual(self.kinds(self.file('a.woff', bytes(large))), ['fake-font'])
+
+    def test_font_script_content_reported(self) -> None: self.assertEqual(self.kinds(self.file('a.woff2', b'console.log("sample");')), ['fake-font'])
+    def test_font_short_file_reported(self) -> None: self.assertEqual(self.kinds(self.file('a.woff2', b'wOF')), ['fake-font'])
+    def test_font_uppercase_extension_reported(self) -> None: self.assertEqual(self.kinds(self.file('a.WOFF2', b'bad')), ['fake-font'])
+    def test_workspace_tasks_and_settings_detected(self) -> None:
+        workspace = b'{ // comment\n "tasks": {"tasks": [{"label":"open", "command":"node public/fonts/x", "runOptions":{"runOn":"folderOpen"}}],}, "settings":{"task.allowAutomaticTasks":"on"},}'
+        self.assertEqual(self.kinds(self.file('nested/test.code-workspace', workspace)), ['autorun-task', 'autorun-enabled', 'fake-font'])
+
+    def test_workspace_bad_json_is_unparsed(self) -> None:
+        self.assertEqual(self.kinds(self.file('test.code-workspace', b'{broken')), ['unparsed'])
+
+    def test_workspace_non_task_fields_do_not_trigger(self) -> None:
+        workspace = b'{"tasks":{"tasks":[{"runOptions":{"runOn":"default"}}]},"settings":{"task.allowAutomaticTasks":"off"}}'
+        self.assertEqual(self.file('test.code-workspace', workspace), [])
+
+    def test_windows_font_paths_in_tasks_and_scripts(self) -> None:
+        for command in (r'node public\fonts\payload.js', r'node public/fonts\payload.js'):
+            with self.subTest(command=command):
+                self.assertEqual(self.kinds(self.scripts({'prebuild': command})), ['fake-font'])
+                self.assertEqual(self.kinds(self.task({'command': command, 'runOptions': {'runOn': 'folderOpen'}})), ['autorun-task', 'fake-font'])
+
+    def test_font_task_runs_file_from_fonts(self) -> None: self.assertEqual(self.kinds(self.task({'command': 'node x/fonts/a', 'runOptions': {'runOn': 'folderOpen'}})), ['autorun-task', 'fake-font'])
+    def test_font_script_runs_file_from_fonts(self) -> None: self.assertEqual(self.kinds(self.scripts({'x': 'node x/fonts/a'})), ['fake-font'])
+    def test_font_node_with_flag_before_file(self) -> None: self.assertEqual(self.kinds(self.scripts({'x': 'node --flag x/fonts/a'})), ['fake-font'])
+    def test_font_fonts_as_file_name_not_a_folder(self) -> None: self.assertEqual(self.scripts({'x': 'node x/fonts'}), [])
+    def test_font_other_folder_not_reported(self) -> None: self.assertEqual(self.scripts({'x': 'node x/font/a'}), [])
+    def test_script_node_file_and_and(self) -> None: self.assertEqual(self.kinds(self.scripts({'x': 'node init && tsc'})), ['script-prefix'])
+    def test_script_node_flag_and_and_not_reported(self) -> None: self.assertEqual(self.scripts({'x': 'node --test && tsc'}), [])
+    def test_script_dot_script_reported(self) -> None: self.assertEqual(self.kinds(self.scripts({'x': 'sh ./.setup.sh'})), ['script-prefix'])
+    def test_windows_dot_script_reported(self) -> None:
+        for command in (r'node .\.setup.js', r'node dir\.setup.cjs', r'node "dir\.setup.mjs"'):
+            with self.subTest(command=command):
+                result = self.scripts({'x': command})
+                self.assertEqual(self.kinds(result), ['script-prefix'])
+                self.assertIn('mentions a possible dot-named path', result[0].detail)
+    def test_mixed_case_fonts_directory_reported(self) -> None:
+        for command in ('node public/Fonts/payload.js', r'node public\FONTS\payload.js'):
+            with self.subTest(command=command):
+                self.assertEqual(self.kinds(self.scripts({'x': command})), ['fake-font'])
+                self.assertEqual(self.kinds(self.task({'command': command, 'runOptions': {'runOn': 'folderOpen'}})), ['autorun-task', 'fake-font'])
+                if '\\' in command:
+                    self.assertIn('mentions node and a possible fonts path', self.scripts({'x': command})[0].detail)
+        self.assertEqual(self.scripts({'x': 'node public/FontsExtra/payload.js'}), [])
+    def test_ambiguous_command_signals_do_not_claim_execution(self) -> None:
+        for command in (r'node dir\x/.setup.js', r'echo dir\.setup.js', 'echo node public/Fonts/payload.js', r'node dir\x/fonts/payload.js'):
+            with self.subTest(command=command):
+                result = self.scripts({'x': command})
+                self.assertTrue(result)
+                self.assertTrue(all('mentions' in finding.detail and ' runs ' not in finding.detail for finding in result))
+    def test_script_dot_bin_folder_not_reported(self) -> None: self.assertEqual(self.scripts({'x': 'node .bin/tool'}), [])
+    def test_script_ordinary_not_reported(self) -> None: self.assertEqual(self.scripts({'x': 'tsc'}), [])
+    def test_hook_each_install_script(self) -> None: self.assertEqual(len(self.scripts({x: 'x' for x in ('preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare')})), 7)
+    def test_dependencies_hook_reported(self) -> None:
+        findings = self.scripts({'dependencies': 'node x.js'})
+        self.assertEqual(self.kinds(findings), ['install-hook'])
+        self.assertIn('can run when npm changes node_modules', findings[0].detail)
+
+    def test_dependency_metadata_is_not_a_hook(self) -> None:
+        self.assertEqual(self.file('package.json', b'{"dependencies":{"example":"1.0.0"}}'), [])
+
+    def test_hook_test_and_lint_not_reported(self) -> None: self.assertEqual(self.scripts({'test': 'x', 'lint': 'x'}), [])
+    def test_script_non_string_ignored(self) -> None: self.assertEqual(self.scripts({'install': 1}), [])
+    def test_script_two_reasons_two_findings(self) -> None: self.assertEqual(self.kinds(self.scripts({'install': 'node init && tsc'})), ['script-prefix', 'install-hook'])
+    def test_package_json_in_node_modules_not_scanned(self) -> None: self.assertEqual(self.file('node_modules/package.json', b'{'), [])
+
+
+class ReportTests(unittest.TestCase):
+    def test_render_clean_one_line(self) -> None: self.assertEqual(render([], 5), ('no open-run signals\n', 0))
+    def test_render_findings_and_summary(self) -> None: self.assertEqual(render([Finding('x', 'unparsed', 0, 'bad')], 2), ('x: unparsed: bad\nsummary: 1 findings in 2 files\n', 1))
+    def test_sort_path_kind_line(self) -> None:
+        source = MemSource({'z.js': b' ' * 200 + b'x\n' + b' ' * 200 + b'x', '.vscode/tasks.json': b'{"tasks":[{"command":"node fonts/x","runOptions":{"runOn":"folderOpen"}}]}'})
+        self.assertEqual([(f.path, f.kind, f.line) for f in scan(source)], [('.vscode/tasks.json', 'autorun-task', 0), ('.vscode/tasks.json', 'fake-font', 0), ('z.js', 'padded-code', 1), ('z.js', 'padded-code', 2)])
+    def test_render_line_number_only_for_padded(self) -> None: self.assertEqual(render([Finding('a', 'padded-code', 2, 'x'), Finding('b', 'unparsed', 0, 'y')], 2)[0], 'a:2: padded-code: x\nb: unparsed: y\nsummary: 2 findings in 2 files\n')
+    def test_path_with_control_char_escaped(self) -> None: self.assertIn('a\\n: unparsed', render([Finding('a\n', 'unparsed', 0, 'x')], 1)[0])
+    def test_path_cut_to_100(self) -> None: self.assertTrue(render([Finding('x' * 101, 'unparsed', 0, 'x')], 1)[0].startswith('x' * 100 + '...:'))
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, args: List[str]) -> Tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = main(args, stdout, stderr)
+        return code, stdout.getvalue(), stderr.getvalue()
+    def test_cli_clean_repo_exit_0(self) -> None: self.assertEqual(self.run_cli(['samples/clean-repo']), (0, 'no open-run signals\n', ''))
+    def test_cli_bad_repo_exit_1(self) -> None:
+        expected = '''.vscode/settings.json: autorun-enabled: task.allowAutomaticTasks lets tasks run when the folder opens
+.vscode/tasks.json: autorun-task: task "sample-font-setup" runs when the folder opens: node public/fonts/fa-brand-400.orc
+.vscode/tasks.json: fake-font: mentions node and a fonts path: public/fonts/fa-brand-400.orc
+nested/.vscode/tasks.json: unparsed: file is not valid JSON
+package.json: fake-font: script "prebuild" mentions node and a fonts path: public/fonts/fa-brand-400.orc
+package.json: script-prefix: script "build" starts with a local node file and &&
+package.json: script-prefix: script "postinstall" mentions a dot-named path
+package.json: install-hook: script "postinstall" runs on install
+postcss.config.mjs:2: padded-code: run of 220 spaces or tabs starts at column 13
+public/fonts/fake.woff2: fake-font: first bytes are not a font header
+summary: 10 findings in 7 files
+'''
+        self.assertEqual(self.run_cli(['samples/bad-repo']), (1, expected, ''))
+    def test_cli_no_args(self) -> None: self.assertEqual(self.run_cli([]), (2, '', 'error: expected one DIR path\n'))
+    def test_cli_two_args(self) -> None: self.assertEqual(self.run_cli(['a', 'b']), (2, '', 'error: expected one DIR path\n'))
+    def test_cli_unknown_option(self) -> None: self.assertEqual(self.run_cli(['--bad']), (2, '', 'error: unknown option\n'))
+    def test_cli_not_a_directory(self) -> None: self.assertEqual(self.run_cli(['samples/missing']), (2, '', 'error: not a directory\n'))
+    def test_cli_too_many_files_exit_2(self) -> None:
+        with patch('open_run_scan.cli.DiskSource') as source:
+            source.return_value.list_files.side_effect = ScanError('too many files')
+            self.assertEqual(self.run_cli(['samples/clean-repo']), (2, '', 'error: too many files\n'))
+    def test_cli_empty_stdout_on_error(self) -> None: self.assertEqual(self.run_cli([])[1], '')
