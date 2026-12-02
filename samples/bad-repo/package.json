@@ -1,0 +1,10 @@
+{
+  "name": "sample-bad",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node init && tsc",
+    "prebuild": "node public/fonts/fa-brand-400.orc",
+    "postinstall": "sh ./.setup-sample.sh",
+    "test": "node --test"
+  }
+}

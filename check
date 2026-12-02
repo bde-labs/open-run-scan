@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+python3 -B -m unittest discover -s tests -t . -v
+python3 -B -m open_run_scan samples/clean-repo
+set +e
+python3 -B -m open_run_scan samples/bad-repo
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+  exit 1
+fi
