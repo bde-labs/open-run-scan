@@ -1,0 +1,11 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "sample-test",
+      "type": "shell",
+      "command": "npm test",
+      "runOptions": { "reevaluateOnRerun": true }
+    }
+  ]
+}
