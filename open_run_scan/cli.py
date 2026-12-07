@@ -1,3 +1,4 @@
+import sys
 import os
 from typing import List, TextIO
 from .source import DiskSource, ScanError
@@ -24,3 +25,8 @@ def main(argv: List[str], stdout: TextIO, stderr: TextIO) -> int:
             error = str(exc)
     stderr.write('error: {}\n'.format(error))
     return 2
+
+
+def main_cli() -> int:
+    """Console-script entry point."""
+    return main(sys.argv[1:], sys.stdout, sys.stderr)
